@@ -49,9 +49,14 @@ public partial class SpiderForm : Form
     private StatusStrip _statusStrip;
     private ToolStripStatusLabel _lblMoves;
     private ToolStripStatusLabel _lblTime;
-    // Cronómetro
+    private ToolStripButton _btnPause = null!;
+    // Cronómetro y estado de pausa
     private System.Windows.Forms.Timer _gameTimer;
     private int _elapsedSeconds;
+    private bool _isPaused = false;
+    private Panel _pnlPauseOverlay = null!;
+    private Label _lblPauseTitle = null!;
+    private Button _btnOverlayResume = null!;
     // Theme
     private GameTheme _currentTheme = GameTheme.Dark;
     public SpiderForm()
@@ -74,6 +79,7 @@ public partial class SpiderForm : Form
 
         InitializeMenu();
         InitializeStatusBar();
+        InitializePauseOverlay();
 
         // Empezar por defecto en Personalizado
         StartBrandNewGame(GameDifficulty.Personalizado);
@@ -120,7 +126,7 @@ public partial class SpiderForm : Form
                     Top = currentY,
                     SizeMode = PictureBoxSizeMode.StretchImage,
                     Image = GetCardImage(card), // Método que lee de Properties.Resources
-                    Cursor = card.IsFaceUp ? Cursors.Hand : Cursors.Default
+                    Cursor = (!_isPaused && card.IsFaceUp) ? Cursors.Hand : Cursors.Default
                 };
 
                 // Suscribir eventos de mouse
@@ -139,6 +145,12 @@ public partial class SpiderForm : Form
 
                 currentY += card.IsFaceUp ? yOffsetDescubierta : yOffsetTapada;
             }
+        }
+
+        if (_isPaused && _pnlPauseOverlay != null)
+        {
+            PositionPauseOverlay();
+            _pnlPauseOverlay.BringToFront();
         }
     }
 
@@ -187,7 +199,7 @@ public partial class SpiderForm : Form
 
     private void Card_MouseMove(object sender, MouseEventArgs e)
     {
-        if (_draggedPbs.Count == 0) return;
+        if (_draggedPbs.Count == 0 || _isPaused) return;
 
         // Mover en bloque calculando el delta
         int deltaX = e.X - _mouseOffset.X;
@@ -202,7 +214,7 @@ public partial class SpiderForm : Form
 
     private void Card_MouseUp(object sender, MouseEventArgs e)
     {
-        if (_draggedPbs.Count == 0 || _isAnimating) return;
+        if (_draggedPbs.Count == 0 || _isAnimating || _isPaused) return;
 
         var targetPb = _draggedPbs.First();
         var destinationColumn = GetColumnUnderMouse(targetPb);
@@ -311,6 +323,7 @@ public partial class SpiderForm : Form
         {
             _pbStock.Image = Properties.Resources.CardBack;
             _pbStock.BorderStyle = BorderStyle.None;
+            _pbStock.Cursor = _isPaused ? Cursors.Default : Cursors.Hand;
             _lblStockCount.Text = $"{_gameTable.CardsLeftInStock} cartas";
             _lblStockCount.Visible = true;
         }
@@ -319,6 +332,7 @@ public partial class SpiderForm : Form
             // Mazo vacío: Recuadro transparente
             _pbStock.Image = null;
             _pbStock.BorderStyle = BorderStyle.FixedSingle;
+            _pbStock.Cursor = Cursors.Default;
             _lblStockCount.Visible = false;
         }
 
@@ -328,7 +342,7 @@ public partial class SpiderForm : Form
     }
     private void StockPile_Click(object? sender, EventArgs e)
     {
-        if (_isAnimating || _gameTable.IsGameWon) return;
+        if (_isAnimating || _isPaused || _gameTable.IsGameWon) return;
 
         var dealCommand = new SpiderDealCommand(_gameTable, _dealer);
         var macro = new SpiderMacroCommand();
@@ -402,7 +416,7 @@ public partial class SpiderForm : Form
 
     private void Card_MouseEnter(object? sender, EventArgs e)
     {
-        if (_isAnimating || _gameTable.IsGameWon) return;
+        if (_isAnimating || _isPaused || _gameTable.IsGameWon) return;
 
         var pb = sender as PictureBox;
         if (pb == null || _draggedPbs.Count > 0) return;
@@ -442,7 +456,7 @@ public partial class SpiderForm : Form
 
     private void Card_MouseDown(object sender, MouseEventArgs e)
     {
-        if (_isAnimating || _gameTable.IsGameWon) return;
+        if (_isAnimating || _isPaused || _gameTable.IsGameWon) return;
 
         if (e.Button != MouseButtons.Left) return;
 
@@ -473,6 +487,11 @@ public partial class SpiderForm : Form
     }
     private void Card_MouseLeave(object? sender, EventArgs e)
     {
+        ClearHoveredCards();
+    }
+
+    private void ClearHoveredCards()
+    {
         // Apagar el efecto de todas las cartas que estaban iluminadas
         foreach (var hPb in _hoveredPbs)
         {
@@ -486,6 +505,16 @@ public partial class SpiderForm : Form
     private void SpiderForm_KeyDown(object? sender, KeyEventArgs e)
     {
         if (_isAnimating || _gameTable.IsGameWon) return;// <--- BLOQUEO DE VICTORIA
+
+        // Atajo de teclado: P para pausar / reanudar
+        if (!e.Control && !e.Alt && !e.Shift && e.KeyCode == Keys.P)
+        {
+            e.SuppressKeyPress = true;
+            TogglePause();
+            return;
+        }
+
+        if (_isPaused) return;
 
         // Detectar la combinación exacta: Ctrl presionado y la tecla Z
         if (e.Control && e.KeyCode == Keys.Z)
@@ -556,6 +585,14 @@ public partial class SpiderForm : Form
         if (_gameTable.IsGameWon)
         {
             _gameTimer.Stop(); // Detenemos el cronómetro al ganar
+            _isPaused = false;
+            if (_pnlPauseOverlay != null) _pnlPauseOverlay.Visible = false;
+            if (_btnPause != null)
+            {
+                _btnPause.Enabled = false;
+                UpdatePauseButtonAppearance();
+            }
+            UpdateTimeLabel();
             // Mostramos el mensaje y capturamos la respuesta
             var result = MessageBox.Show(
                 "¡Felicidades! Has completado todos los palos y ganado el juego de Spider Solitaire.\n\n¿Quieres jugar una nueva partida?",
@@ -819,12 +856,19 @@ public partial class SpiderForm : Form
 
         // 3. Forzar detención de animaciones previas si el usuario reinició rápido
         _isAnimating = false;
+        _isPaused = false;
+        if (_pnlPauseOverlay != null) _pnlPauseOverlay.Visible = false;
+        if (_btnPause != null)
+        {
+            _btnPause.Enabled = true;
+            UpdatePauseButtonAppearance();
+        }
 
         CalculateDimensions();
         RenderBoard();
 
         _elapsedSeconds = 0;
-        _lblTime.Text = "Tiempo: 00:00";
+        UpdateTimeLabel();
         UpdateStatusBar();
         _gameTimer.Start();
     }
@@ -852,7 +896,8 @@ public partial class SpiderForm : Form
         {
             Dock = DockStyle.Bottom,
             Visible = true,
-            SizingGrip = false
+            SizingGrip = false,
+            ShowItemToolTips = true
         };
         _statusStrip.BackColor = Color.WhiteSmoke;
 
@@ -865,9 +910,20 @@ public partial class SpiderForm : Form
         _lblTime = new ToolStripStatusLabel("Tiempo: 00:00");
         _lblTime.Font = new Font("Segoe UI", 10, FontStyle.Bold);
 
+        _btnPause = new ToolStripButton("⏸ Pausa")
+        {
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+            DisplayStyle = ToolStripItemDisplayStyle.Text,
+            Margin = new Padding(10, 1, 6, 1),
+            ToolTipText = "Pausar o reanudar el reloj del juego (Tecla P)"
+        };
+        _btnPause.Click += (s, e) => TogglePause();
+
         _statusStrip.Items.Add(_lblMoves);
         _statusStrip.Items.Add(springLabel);
         _statusStrip.Items.Add(_lblTime);
+        _statusStrip.Items.Add(new ToolStripSeparator());
+        _statusStrip.Items.Add(_btnPause);
 
         this.Controls.Add(_statusStrip);
 
@@ -877,15 +933,140 @@ public partial class SpiderForm : Form
         _statusStrip.BringToFront();
     }
 
+    private void InitializePauseOverlay()
+    {
+        _pnlPauseOverlay = new Panel
+        {
+            Size = new Size(300, 130),
+            BorderStyle = BorderStyle.FixedSingle,
+            Visible = false
+        };
+
+        _lblPauseTitle = new Label
+        {
+            Text = "Juego en Pausa",
+            AutoSize = false,
+            Size = new Size(298, 45),
+            Location = new Point(0, 18),
+            TextAlign = ContentAlignment.MiddleCenter,
+            Font = new Font("Segoe UI", 14, FontStyle.Bold)
+        };
+
+        _btnOverlayResume = new Button
+        {
+            Text = "▶ Reanudar",
+            Size = new Size(140, 38),
+            Location = new Point(80, 72),
+            FlatStyle = FlatStyle.Flat,
+            Font = new Font("Segoe UI", 10, FontStyle.Bold),
+            Cursor = Cursors.Hand
+        };
+        _btnOverlayResume.Click += (s, e) => TogglePause();
+
+        _pnlPauseOverlay.Controls.Add(_lblPauseTitle);
+        _pnlPauseOverlay.Controls.Add(_btnOverlayResume);
+        this.Controls.Add(_pnlPauseOverlay);
+
+        UpdatePauseOverlayTheme();
+    }
+
+    private void PositionPauseOverlay()
+    {
+        if (_pnlPauseOverlay == null) return;
+
+        int x = Math.Max(0, (this.ClientSize.Width - _pnlPauseOverlay.Width) / 2);
+        int y = Math.Max(0, (this.ClientSize.Height - _pnlPauseOverlay.Height) / 2);
+        _pnlPauseOverlay.Location = new Point(x, y);
+    }
+
+    private void TogglePause()
+    {
+        if (_isAnimating || _draggedPbs.Count > 0 || _gameTable == null || _gameTable.IsGameWon)
+            return;
+
+        SetPaused(!_isPaused);
+    }
+
+    private void SetPaused(bool paused)
+    {
+        _isPaused = paused;
+
+        if (_isPaused)
+        {
+            _gameTimer.Stop();
+            ClearHoveredCards();
+
+            if (_pbStock != null)
+                _pbStock.Cursor = Cursors.Default;
+
+            foreach (var pb in _pbToCard.Keys)
+                pb.Cursor = Cursors.Default;
+
+            PositionPauseOverlay();
+            _pnlPauseOverlay.Visible = true;
+            _pnlPauseOverlay.BringToFront();
+        }
+        else
+        {
+            _pnlPauseOverlay.Visible = false;
+
+            if (_pbStock != null)
+                _pbStock.Cursor = _gameTable.CardsLeftInStock > 0 ? Cursors.Hand : Cursors.Default;
+
+            foreach (var kvp in _pbToCard)
+                kvp.Key.Cursor = kvp.Value.IsFaceUp ? Cursors.Hand : Cursors.Default;
+
+            _gameTimer.Start();
+        }
+
+        UpdatePauseButtonAppearance();
+        UpdateTimeLabel();
+    }
+
+    private void UpdatePauseButtonAppearance()
+    {
+        if (_btnPause == null) return;
+
+        if (_isPaused)
+        {
+            _btnPause.Text = "▶ Reanudar";
+            _btnPause.BackColor = Color.FromArgb(217, 119, 6);
+            _btnPause.ForeColor = Color.White;
+        }
+        else
+        {
+            _btnPause.Text = "⏸ Pausa";
+            _btnPause.BackColor = Color.Transparent;
+            _btnPause.ForeColor = _lblTime?.ForeColor ?? Color.Black;
+        }
+    }
+
+    private void UpdatePauseOverlayTheme()
+    {
+        if (_pnlPauseOverlay == null) return;
+
+        bool isDark = _statusStrip != null && _statusStrip.BackColor.GetBrightness() < 0.5f;
+        _pnlPauseOverlay.BackColor = isDark ? Color.FromArgb(35, 35, 35) : Color.WhiteSmoke;
+        _lblPauseTitle.ForeColor = isDark ? Color.White : Color.Black;
+        _btnOverlayResume.BackColor = Color.FromArgb(217, 119, 6);
+        _btnOverlayResume.ForeColor = Color.White;
+        _btnOverlayResume.FlatAppearance.BorderSize = 0;
+    }
+
+    private void UpdateTimeLabel()
+    {
+        TimeSpan time = TimeSpan.FromSeconds(_elapsedSeconds);
+        _lblTime.Text = _isPaused
+            ? $"Tiempo: {time:mm\\:ss} (Pausado)"
+            : $"Tiempo: {time:mm\\:ss}";
+    }
+
     private void GameTimer_Tick(object? sender, EventArgs e)
     {
-        if (_gameTable == null || _gameTable.IsGameWon) return;
+        if (_gameTable == null || _gameTable.IsGameWon || _isPaused) return;
 
         _elapsedSeconds++;
-
-        // Dar formato MM:SS al tiempo
-        TimeSpan time = TimeSpan.FromSeconds(_elapsedSeconds);
-        _lblTime.Text = $"Tiempo: {time:mm\\:ss}";
+        UpdateTimeLabel();
     }
 
     // Método de ayuda para sincronizar el texto con el motor
@@ -902,9 +1083,11 @@ public partial class SpiderForm : Form
         this.BackColor = theme == GameTheme.Dark ? Color.FromArgb(40, 40, 40) : SystemColors.Control;
         _statusStrip.BackColor = theme == GameTheme.Dark ? Color.FromArgb(25, 25, 25) : Color.WhiteSmoke;
     
-    Color textColor = theme == GameTheme.Dark ? Color.White : Color.Black;
+        Color textColor = theme == GameTheme.Dark ? Color.White : Color.Black;
         _lblMoves.ForeColor = textColor;
         _lblTime.ForeColor = textColor;
+        UpdatePauseButtonAppearance();
+        UpdatePauseOverlayTheme();
 
         if (_lblStockCount != null)
         {
