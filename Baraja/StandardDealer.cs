@@ -54,6 +54,14 @@ public class StandardDealer : IDealer
 
         return Result<List<Card>>.Success(dealtCards);
     }
+    public IReadOnlyList<Card> PeekMany(int count)
+    {
+        if (count <= 0 || _drawPile.Count == 0)
+            return [];
+
+        return _drawPile.Take(Math.Min(count, _drawPile.Count)).ToList().AsReadOnly();
+    }
+
     public void Return(Card card)
     {
         _drawPile.Push(card);

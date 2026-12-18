@@ -10,6 +10,9 @@ public class SpiderGameTable
 
     // Exponemos las cartas restantes en el mazo (Stock)
     public int CardsLeftInStock => _dealer.RemainingCards;
+
+    // Permite espiar las próximas cartas que caerán en la siguiente repartida (una por columna)
+    public IReadOnlyList<Card> PeekNextDeal() => _dealer.PeekMany(Columns.Count);
     // Nueva zona de juego
     public IReadOnlyList<SpiderFoundation> Foundations { get; }
     public SpiderGameTable(IDealer dealer)

@@ -3,6 +3,7 @@ using Baraja.Commands;
 using Baraja.Implementaciones;
 using Baraja.Implementaciones.Spider;
 using Baraja.Interfaces;
+using System.Drawing.Imaging;
 
 namespace WinFormsUI;
 
@@ -57,8 +58,19 @@ public partial class SpiderForm : Form
     private Panel _pnlPauseOverlay = null!;
     private Label _lblPauseTitle = null!;
     private Button _btnOverlayResume = null!;
-    // Theme
+    // Theme y opciones de vista
     private GameTheme _currentTheme = GameTheme.Dark;
+    private bool _showHiddenCards = false;
+    private bool _showStockPreview = false;
+    private ToolStripMenuItem _miShowHiddenCards = null!;
+    private ToolStripMenuItem _miPeekNextDeal = null!;
+    private readonly Dictionary<string, Bitmap> _dimmedCardCache = new();
+    private Panel _pnlStockPreview = null!;
+    private Label _lblStockPreviewTitle = null!;
+    private Button _btnStockPreviewDeal = null!;
+    private Button _btnStockPreviewClose = null!;
+    private readonly List<PictureBox> _stockPreviewCardPbs = new();
+    private ToolTip _uiToolTip = null!;
     public SpiderForm()
     {
         InitializeComponent();
@@ -74,12 +86,14 @@ public partial class SpiderForm : Form
         this.MinimumSize = new Size(800, 600);
         this.Size = new Size(1200, 800); // Esto calculará una escala ~1.2 de inicio
 
-        // 3. Suscribir evento de cambio de tamaño
+        // 3. Suscribir evento de cambio de tamaño y cierre
         this.SizeChanged += SpiderForm_SizeChanged;
+        this.FormClosed += SpiderForm_FormClosed;
 
         InitializeMenu();
         InitializeStatusBar();
         InitializePauseOverlay();
+        InitializeStockPreview();
 
         // Empezar por defecto en Personalizado
         StartBrandNewGame(GameDifficulty.Personalizado);
@@ -107,8 +121,6 @@ public partial class SpiderForm : Form
         int cardWidth = CardWidth;
         int cardHeight = CardHeight;
         int colSpacing = ColumnSpacing;
-        int yOffsetTapada = 10;
-        int yOffsetDescubierta = 25;
 
         // Renderizar Columnas
         for (int i = 0; i < _gameTable.Columns.Count; i++)
@@ -143,9 +155,11 @@ public partial class SpiderForm : Form
                 this.Controls.Add(pb);
                 pb.BringToFront(); // Crucial para que se apilen correctamente
 
-                currentY += card.IsFaceUp ? yOffsetDescubierta : yOffsetTapada;
+                currentY += GetCardVerticalOffset(card.IsFaceUp);
             }
         }
+
+        RenderStockPreview();
 
         if (_isPaused && _pnlPauseOverlay != null)
         {
@@ -154,23 +168,104 @@ public partial class SpiderForm : Form
         }
     }
 
+    private int GetCardVerticalOffset(bool isFaceUp)
+    {
+        const int yOffsetTapada = 10;
+        const int yOffsetDescubierta = 25;
+        return (isFaceUp || _showHiddenCards) ? yOffsetDescubierta : yOffsetTapada;
+    }
+
     private Image GetCardImage(PlayableCard card)
     {
         string themeSuffix = _currentTheme == GameTheme.Dark ? "_Dark" : "";
 
-        // 1. Dorso de la carta
+        // 1. Carta boca abajo: dorso normal o cara atenuada en modo Tablero Abierto
         if (!card.IsFaceUp)
         {
+            if (_showHiddenCards)
+            {
+                return GetDimmedCardImage(card);
+            }
+
             var backImage = Properties.Resources.ResourceManager.GetObject($"CardBack{themeSuffix}");
             return (Image)backImage ?? Properties.Resources.CardBack;
         }
 
         // 2. Carta descubierta
-        string resourceName = $"{card.Card.Suit}_{card.Card.Rank}{themeSuffix}";
-        var image = (Image)Properties.Resources.ResourceManager.GetObject(resourceName);
+        return GetFaceUpCardImage(card.Card);
+    }
+
+    private Image GetFaceUpCardImage(Card card)
+    {
+        string themeSuffix = _currentTheme == GameTheme.Dark ? "_Dark" : "";
+        string resourceName = $"{card.Suit}_{card.Rank}{themeSuffix}";
+        var image = (Image?)Properties.Resources.ResourceManager.GetObject(resourceName);
 
         if (image == null) return CreateFallbackCardImage(resourceName);
         return image;
+    }
+
+    private Image GetDimmedCardImage(PlayableCard card)
+    {
+        string themeSuffix = _currentTheme == GameTheme.Dark ? "_Dark" : "";
+        string resourceName = $"{card.Card.Suit}_{card.Card.Rank}{themeSuffix}";
+
+        if (_dimmedCardCache.TryGetValue(resourceName, out var cached))
+        {
+            return cached;
+        }
+
+        using Image baseImage = (Image?)Properties.Resources.ResourceManager.GetObject(resourceName)
+            ?? CreateFallbackCardImage(resourceName);
+
+        var dimmed = CreateDimmedCardImage(baseImage);
+        _dimmedCardCache[resourceName] = dimmed;
+        return dimmed;
+    }
+
+    private static Bitmap CreateDimmedCardImage(Image source)
+    {
+        var bmp = new Bitmap(source.Width, source.Height);
+        using var g = Graphics.FromImage(bmp);
+
+        // Atenuamos brillo con un ligero tono frío para distinguir claramente cartas ocultas en ambos temas
+        var colorMatrix = new ColorMatrix(new float[][]
+        {
+            new float[] { 0.62f, 0f,    0f,    0f, 0f },
+            new float[] { 0f,    0.62f, 0f,    0f, 0f },
+            new float[] { 0f,    0f,    0.66f, 0f, 0f },
+            new float[] { 0f,    0f,    0f,    1f, 0f },
+            new float[] { 0.02f, 0.04f, 0.08f, 0f, 1f }
+        });
+
+        using var attributes = new ImageAttributes();
+        attributes.SetColorMatrix(colorMatrix);
+
+        g.DrawImage(
+            source,
+            new Rectangle(0, 0, bmp.Width, bmp.Height),
+            0, 0, source.Width, source.Height,
+            GraphicsUnit.Pixel,
+            attributes
+        );
+
+        // Borde sutil para reforzar visualmente que la carta sigue bloqueada/oculta
+        using var borderPen = new Pen(Color.FromArgb(140, 110, 135, 170), 2f);
+        g.DrawRectangle(borderPen, 1, 1, bmp.Width - 3, bmp.Height - 3);
+
+        return bmp;
+    }
+
+    private void SpiderForm_FormClosed(object? sender, FormClosedEventArgs e)
+    {
+        foreach (var bmp in _dimmedCardCache.Values)
+        {
+            bmp.Dispose();
+        }
+        _dimmedCardCache.Clear();
+
+        ClearStockPreviewCards();
+        _uiToolTip?.Dispose();
     }
 
     // Método salvavidas: Dibuja una carta en blanco con el nombre escrito
@@ -304,7 +399,10 @@ public partial class SpiderForm : Form
                 SizeMode = PictureBoxSizeMode.StretchImage,
                 Cursor = Cursors.Hand
             };
-            _pbStock.Click += StockPile_Click;
+            _pbStock.MouseClick += StockPile_MouseClick;
+            _uiToolTip.SetToolTip(
+                _pbStock,
+                "Clic izquierdo: repartir 10 cartas | Clic derecho: espiar próxima repartida (Ctrl+E)");
             this.Controls.Add(_pbStock);
 
             _lblStockCount = new Label
@@ -340,7 +438,26 @@ public partial class SpiderForm : Form
         _pbStock.BringToFront();
         _lblStockCount.BringToFront();
     }
-    private void StockPile_Click(object? sender, EventArgs e)
+    private void StockPile_MouseClick(object? sender, MouseEventArgs e)
+    {
+        if (_isAnimating || _isPaused || _gameTable.IsGameWon) return;
+
+        if (e.Button == MouseButtons.Right)
+        {
+            if (_gameTable.CardsLeftInStock > 0)
+            {
+                SetStockPreviewVisible(!_showStockPreview);
+            }
+            return;
+        }
+
+        if (e.Button == MouseButtons.Left)
+        {
+            DealFromStock();
+        }
+    }
+
+    private void DealFromStock()
     {
         if (_isAnimating || _isPaused || _gameTable.IsGameWon) return;
 
@@ -350,6 +467,12 @@ public partial class SpiderForm : Form
         var result = dealCommand.Execute();
         if (result.IsSuccess)
         {
+            // Ocultamos temporalmente el panel de vista previa durante el vuelo de las cartas
+            if (_pnlStockPreview != null)
+            {
+                _pnlStockPreview.Visible = false;
+            }
+
             macro.AddCommand(dealCommand);
 
             var animations = new List<(PictureBox, Point, Point)>();
@@ -363,12 +486,10 @@ public partial class SpiderForm : Form
 
                 // Calcular a dónde tiene que caer en la pantalla
                 int targetY = BoardStartY;
-                int yOffsetTapada = 10;
-                int yOffsetDescubierta = 25;
 
                 for (int c = 0; c < column.Cards.Count - 1; c++)
                 {
-                    targetY += column.Cards[c].IsFaceUp ? yOffsetDescubierta : yOffsetTapada;
+                    targetY += GetCardVerticalOffset(column.Cards[c].IsFaceUp);
                 }
                 int targetX = BoardStartX + (i * ColumnSpacing);
 
@@ -515,6 +636,14 @@ public partial class SpiderForm : Form
         }
 
         if (_isPaused) return;
+
+        // Escape cierra la vista previa de la próxima repartida
+        if (!e.Control && !e.Alt && !e.Shift && e.KeyCode == Keys.Escape && _showStockPreview)
+        {
+            e.SuppressKeyPress = true;
+            SetStockPreviewVisible(false);
+            return;
+        }
 
         // Detectar la combinación exacta: Ctrl presionado y la tecla Z
         if (e.Control && e.KeyCode == Keys.Z)
@@ -807,13 +936,39 @@ public partial class SpiderForm : Form
 
     private ToolStripMenuItem CreateViewMenu()
     {
-        var viewMenu = new ToolStripMenuItem("Vista (Tema)");
+        var viewMenu = new ToolStripMenuItem("Vista");
 
         viewMenu.DropDownItems.Add(
-            CreateThemeMenuItem("Claro", GameTheme.Light));
+            CreateThemeMenuItem("Tema Claro", GameTheme.Light));
 
         viewMenu.DropDownItems.Add(
-            CreateThemeMenuItem("Oscuro", GameTheme.Dark));
+            CreateThemeMenuItem("Tema Oscuro", GameTheme.Dark));
+
+        viewMenu.DropDownItems.Add(new ToolStripSeparator());
+
+        _miShowHiddenCards = new ToolStripMenuItem("Mostrar cartas ocultas")
+        {
+            CheckOnClick = true,
+            Checked = _showHiddenCards,
+            ShortcutKeys = Keys.Control | Keys.O
+        };
+        _miShowHiddenCards.CheckedChanged += (s, e) =>
+        {
+            _showHiddenCards = _miShowHiddenCards.Checked;
+            if (_gameTable != null && !_isAnimating)
+            {
+                RenderBoard();
+            }
+        };
+        viewMenu.DropDownItems.Add(_miShowHiddenCards);
+
+        _miPeekNextDeal = new ToolStripMenuItem("Espiar próxima repartida")
+        {
+            Checked = _showStockPreview,
+            ShortcutKeys = Keys.Control | Keys.E
+        };
+        _miPeekNextDeal.Click += (s, e) => SetStockPreviewVisible(!_showStockPreview);
+        viewMenu.DropDownItems.Add(_miPeekNextDeal);
 
         return viewMenu;
     }
@@ -857,6 +1012,9 @@ public partial class SpiderForm : Form
         // 3. Forzar detención de animaciones previas si el usuario reinició rápido
         _isAnimating = false;
         _isPaused = false;
+        _showStockPreview = false;
+        if (_miPeekNextDeal != null) _miPeekNextDeal.Checked = false;
+        if (_pnlStockPreview != null) _pnlStockPreview.Visible = false;
         if (_pnlPauseOverlay != null) _pnlPauseOverlay.Visible = false;
         if (_btnPause != null)
         {
@@ -996,6 +1154,9 @@ public partial class SpiderForm : Form
             _gameTimer.Stop();
             ClearHoveredCards();
 
+            if (_pnlStockPreview != null)
+                _pnlStockPreview.Visible = false;
+
             if (_pbStock != null)
                 _pbStock.Cursor = Cursors.Default;
 
@@ -1016,6 +1177,7 @@ public partial class SpiderForm : Form
             foreach (var kvp in _pbToCard)
                 kvp.Key.Cursor = kvp.Value.IsFaceUp ? Cursors.Hand : Cursors.Default;
 
+            RenderStockPreview();
             _gameTimer.Start();
         }
 
@@ -1096,5 +1258,183 @@ public partial class SpiderForm : Form
 
         // Fuerza el redibujado para actualizar las imágenes de las cartas
         if (_gameTable != null) RenderBoard();
+    }
+
+    private void InitializeStockPreview()
+    {
+        _uiToolTip = new ToolTip();
+
+        _pnlStockPreview = new Panel
+        {
+            BorderStyle = BorderStyle.FixedSingle,
+            Visible = false
+        };
+        _pnlStockPreview.MouseClick += StockPreview_MouseClick;
+
+        _lblStockPreviewTitle = new Label
+        {
+            AutoSize = false,
+            AutoEllipsis = true,
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+            TextAlign = ContentAlignment.MiddleLeft
+        };
+        _lblStockPreviewTitle.MouseClick += StockPreview_MouseClick;
+
+        _btnStockPreviewDeal = new Button
+        {
+            Text = "Repartir ahora",
+            FlatStyle = FlatStyle.Flat,
+            Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+            Cursor = Cursors.Hand
+        };
+        _btnStockPreviewDeal.FlatAppearance.BorderSize = 0;
+        _btnStockPreviewDeal.Click += (s, e) => DealFromStock();
+
+        _btnStockPreviewClose = new Button
+        {
+            Text = "✕",
+            FlatStyle = FlatStyle.Flat,
+            Font = new Font("Segoe UI", 9f, FontStyle.Bold),
+            Cursor = Cursors.Hand
+        };
+        _btnStockPreviewClose.FlatAppearance.BorderSize = 0;
+        _btnStockPreviewClose.Click += (s, e) => SetStockPreviewVisible(false);
+        _uiToolTip.SetToolTip(_btnStockPreviewClose, "Cerrar vista previa (Esc / Ctrl+E / Clic derecho)");
+
+        _pnlStockPreview.Controls.Add(_lblStockPreviewTitle);
+        _pnlStockPreview.Controls.Add(_btnStockPreviewDeal);
+        _pnlStockPreview.Controls.Add(_btnStockPreviewClose);
+        this.Controls.Add(_pnlStockPreview);
+    }
+
+    private void StockPreview_MouseClick(object? sender, MouseEventArgs e)
+    {
+        if (e.Button == MouseButtons.Right)
+        {
+            SetStockPreviewVisible(false);
+        }
+    }
+
+    private void SetStockPreviewVisible(bool visible)
+    {
+        if (visible && (_gameTable == null || _gameTable.CardsLeftInStock == 0 || _gameTable.IsGameWon || _isPaused || _isAnimating))
+        {
+            visible = false;
+        }
+
+        _showStockPreview = visible;
+
+        if (_miPeekNextDeal != null)
+        {
+            _miPeekNextDeal.Checked = visible;
+        }
+
+        if (_gameTable != null && !_isAnimating)
+        {
+            RenderStockPreview();
+        }
+    }
+
+    private void ClearStockPreviewCards()
+    {
+        if (_pnlStockPreview == null) return;
+
+        foreach (var pb in _stockPreviewCardPbs)
+        {
+            _pnlStockPreview.Controls.Remove(pb);
+            pb.Image?.Dispose();
+            pb.Dispose();
+        }
+        _stockPreviewCardPbs.Clear();
+    }
+
+    private void RenderStockPreview()
+    {
+        if (_pnlStockPreview == null) return;
+
+        bool hasCardsToPeek = _gameTable != null && _gameTable.CardsLeftInStock > 0 && !_gameTable.IsGameWon;
+        if (_miPeekNextDeal != null)
+        {
+            _miPeekNextDeal.Enabled = hasCardsToPeek;
+        }
+
+        if (!hasCardsToPeek && _showStockPreview)
+        {
+            _showStockPreview = false;
+            if (_miPeekNextDeal != null) _miPeekNextDeal.Checked = false;
+        }
+
+        if (!_showStockPreview || !hasCardsToPeek || _isPaused || _isAnimating)
+        {
+            _pnlStockPreview.Visible = false;
+            return;
+        }
+
+        var nextCards = _gameTable!.PeekNextDeal();
+        if (nextCards.Count == 0)
+        {
+            _pnlStockPreview.Visible = false;
+            return;
+        }
+
+        int padX = 12;
+        int panelLeft = Math.Max(4, BoardStartX - padX);
+        int columnsRightEdge = BoardStartX + ((_gameTable.Columns.Count - 1) * ColumnSpacing) + CardWidth;
+        int panelWidth = Math.Min(this.ClientSize.Width - panelLeft - 4, (columnsRightEdge - panelLeft) + padX);
+
+        int headerHeight = 28;
+        int topY = (MainMenuStrip?.Bottom ?? 24) + 4;
+        int availableHeight = Math.Max(headerHeight + 44, BoardStartY - topY - 4);
+        int previewCardHeight = Math.Min(CardHeight, availableHeight - headerHeight - 8);
+        int previewCardWidth = Math.Max(28, (int)Math.Round(previewCardHeight * (CardWidth / (double)Math.Max(1, CardHeight))));
+        int panelHeight = headerHeight + previewCardHeight + 10;
+
+        _pnlStockPreview.Location = new Point(panelLeft, topY);
+        _pnlStockPreview.Size = new Size(panelWidth, panelHeight);
+
+        bool isDark = _currentTheme == GameTheme.Dark;
+        _pnlStockPreview.BackColor = isDark ? Color.FromArgb(30, 35, 44) : Color.FromArgb(242, 246, 252);
+        _lblStockPreviewTitle.ForeColor = isDark ? Color.White : Color.FromArgb(25, 30, 40);
+        _btnStockPreviewDeal.BackColor = Color.FromArgb(37, 99, 235);
+        _btnStockPreviewDeal.ForeColor = Color.White;
+        _btnStockPreviewClose.BackColor = isDark ? Color.FromArgb(65, 70, 82) : Color.FromArgb(220, 226, 235);
+        _btnStockPreviewClose.ForeColor = isDark ? Color.White : Color.FromArgb(30, 35, 45);
+
+        _btnStockPreviewClose.Size = new Size(28, 22);
+        _btnStockPreviewClose.Location = new Point(panelWidth - 34, 3);
+
+        _btnStockPreviewDeal.Size = new Size(106, 22);
+        _btnStockPreviewDeal.Location = new Point(_btnStockPreviewClose.Left - 112, 3);
+
+        _lblStockPreviewTitle.Location = new Point(10, 3);
+        _lblStockPreviewTitle.Size = new Size(Math.Max(80, _btnStockPreviewDeal.Left - 16), 22);
+        _lblStockPreviewTitle.Text = $"👁 Próxima repartida ({nextCards.Count} cartas — quedan {_gameTable.CardsLeftInStock} en el mazo)";
+
+        ClearStockPreviewCards();
+
+        for (int i = 0; i < nextCards.Count; i++)
+        {
+            int colCenterX = BoardStartX + (i * ColumnSpacing) + (CardWidth / 2);
+            int cardLeft = colCenterX - (previewCardWidth / 2) - panelLeft;
+
+            var pb = new PictureBox
+            {
+                Width = previewCardWidth,
+                Height = previewCardHeight,
+                Left = cardLeft,
+                Top = headerHeight + 2,
+                SizeMode = PictureBoxSizeMode.StretchImage,
+                Image = GetFaceUpCardImage(nextCards[i]),
+                Cursor = Cursors.Default
+            };
+            pb.MouseClick += StockPreview_MouseClick;
+            _uiToolTip.SetToolTip(pb, $"Columna {i + 1}");
+
+            _pnlStockPreview.Controls.Add(pb);
+            _stockPreviewCardPbs.Add(pb);
+        }
+
+        _pnlStockPreview.Visible = true;
+        _pnlStockPreview.BringToFront();
     }
 }
